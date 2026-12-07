@@ -1,4 +1,5 @@
 @echo off
+setlocal
 rem usage: tools\nvcc_cubin.bat SRC.cu OUT.cubin [extra nvcc flags]
 rem sm_86 cubin only. host compiler VS2019 (MSVC 14.29), nvcc CUDA 12.8
 call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
