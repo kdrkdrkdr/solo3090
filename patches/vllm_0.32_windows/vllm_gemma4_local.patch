@@ -1,0 +1,698 @@
+diff --git a/vllm/model_executor/models/gemma4.py b/vllm/model_executor/models/gemma4.py
+index d1498f1..21d7e47 100644
+--- a/vllm/model_executor/models/gemma4.py
++++ b/vllm/model_executor/models/gemma4.py
+@@ -1399,6 +1399,66 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
+         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+ 
+ 
++from vllm.triton_utils import tl as _tl, triton as _triton
++
++
++@_triton.jit
++def _i8_logits_kernel(x_ptr, w_ptr, s_ptr, o_ptr, M, N, K, sxm, swn, som,
++                      BM: _tl.constexpr, BN: _tl.constexpr, BK: _tl.constexpr):
++    pid_n = _tl.program_id(0)
++    pid_m = _tl.program_id(1)
++    rm = pid_m * BM + _tl.arange(0, BM)
++    rn = pid_n * BN + _tl.arange(0, BN)
++    rk = _tl.arange(0, BK)
++    acc = _tl.zeros((BM, BN), dtype=_tl.float32)
++    for k in range(0, K, BK):
++        kk = k + rk
++        x = _tl.load(x_ptr + rm[:, None] * sxm + kk[None, :],
++                     mask=(rm[:, None] < M) & (kk[None, :] < K), other=0.0)
++        w = _tl.load(w_ptr + rn[:, None] * swn + kk[None, :],
++                     mask=(rn[:, None] < N) & (kk[None, :] < K), other=128)
++        wf = (w.to(_tl.int32) - 128).to(_tl.float32).to(x.dtype)
++        acc += _tl.dot(x, _tl.trans(wf))
++    s = _tl.load(s_ptr + rn, mask=rn < N, other=0.0).to(_tl.float32)
++    acc = acc * s[None, :]
++    _tl.store(o_ptr + rm[:, None] * som + rn[None, :], acc.to(o_ptr.dtype.element_ty),
++              mask=(rm[:, None] < M) & (rn[None, :] < N))
++
++
++class _Int8TiedLMHeadMethod:
++    """출력 logits = x @ W^T, W 는 임베딩의 8비트 packed 표 (바이트 = q+128, 행마다 scale).
++    Triton 커널로 8비트를 읽으면서 바로 곱함 (16비트 표를 만들지 않음)."""
++
++    def apply(self, layer, x, bias=None):
++        emb = layer.embed
++        u8 = emb.weight_packed.view(torch.uint8)  # [V, H]
++        scale = emb.weight_scale.reshape(-1)
++        x2 = x.reshape(-1, x.shape[-1]).contiguous()
++        M, K = x2.shape
++        N = u8.shape[0]
++        out = torch.empty(M, N, dtype=x.dtype, device=x.device)
++        if M > 0:
++            BM = 16 if M <= 16 else (32 if M <= 32 else 64)
++            grid = (_triton.cdiv(N, 128), _triton.cdiv(M, BM))
++            _i8_logits_kernel[grid](x2, u8, scale, out, M, N, K, x2.stride(0),
++                                    u8.stride(0), out.stride(0), BM=BM, BN=128,
++                                    BK=64 if M > 32 else 128, num_warps=4, num_stages=3)
++        if bias is not None:
++            out += bias
++        return out.reshape(*x.shape[:-1], N)
++
++
++class _Int8TiedLMHead(nn.Module):
++    def __init__(self, embed):
++        super().__init__()
++        object.__setattr__(self, "embed", embed)  # 파라미터 중복 등록 안 함
++        self.quant_method = _Int8TiedLMHeadMethod()
++        self.tp_size = 1
++        self.bias = None
++        self.num_embeddings = embed.num_embeddings
++        self.org_vocab_size = getattr(embed, "org_vocab_size", embed.num_embeddings)
++
++
+ class Gemma4ForCausalLM(
+     nn.Module, SupportsLoRA, SupportsPP, MixtureOfExperts, SupportsEagle3
+ ):
+@@ -1444,14 +1504,20 @@ class Gemma4ForCausalLM(
+             prefix=maybe_prefix(prefix, "model"),
+         )
+ 
+-        self.lm_head = ParallelLMHead(
+-            config.vocab_size,
+-            config.hidden_size,
+-            quant_config=quant_config,
+-            prefix=maybe_prefix(prefix, "lm_head"),
+-        )
+-        if config.tie_word_embeddings:
+-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
++        if config.tie_word_embeddings and hasattr(
++            self.model.embed_tokens, "weight_packed"
++        ):
++            # local patch (embeddinggemma 2026-12-03): 8비트 임베딩 표를 출력층에도 그대로 씀
++            self.lm_head = _Int8TiedLMHead(self.model.embed_tokens)
++        else:
++            self.lm_head = ParallelLMHead(
++                config.vocab_size,
++                config.hidden_size,
++                quant_config=quant_config,
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++            if config.tie_word_embeddings:
++                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+ 
+         self.logits_processor = LogitsProcessor(
+             config.vocab_size,
+diff --git a/vllm/model_executor/models/gemma4_mtp.py b/vllm/model_executor/models/gemma4_mtp.py
+index f9931dd..5d9b3c8 100644
+--- a/vllm/model_executor/models/gemma4_mtp.py
++++ b/vllm/model_executor/models/gemma4_mtp.py
+@@ -570,6 +570,9 @@ class Gemma4MTP(nn.Module):
+                 hidden_states,
+                 self._get_full_lm_head_weight(),
+             )
++        elif getattr(self, "_i8_head", None) is not None:
++            # local patch (embeddinggemma 2026-12-04): 추측 모델 출력층을 8비트 표로 (16비트 0.54GB 매번 읽던 것을 절반으로)
++            logits = self.logits_processor(self._i8_head, hidden_states)
+         else:
+             logits = self.logits_processor(self.lm_head, hidden_states)
+         if logits is not None and self._suppress_idx is not None:
+@@ -597,4 +600,37 @@ class Gemma4MTP(nn.Module):
+                 dtype=torch.long,
+                 device=next(self.parameters()).device,
+             )
++        self._maybe_build_i8_head()
+         return loaded
++
++    def _maybe_build_i8_head(self) -> None:
++        """local patch (embeddinggemma 2026-12-04): lm_head(어휘×draft 차원) 를 행마다 대칭 int8 로 바꿔 둠.
++        추측 모델 출력만 바뀌고 최종 토큰은 대상 모델이 검증하므로 번역 결과에는 영향 없음."""
++        import os
++
++        if os.environ.get("VLLM_MTP_I8_HEAD", "1") != "1" or self.masked_embedding is not None:
++            return
++        from .gemma4 import _Int8TiedLMHead
++
++        w = self.lm_head.weight.data
++        V, H = w.shape
++        if H % 4 != 0:
++            return
++        packed = torch.empty(V, H // 4, dtype=torch.int32, device=w.device)
++        scale = torch.empty(V, 1, dtype=torch.bfloat16, device=w.device)
++        for s0 in range(0, V, 32768):
++            x = w[s0 : s0 + 32768].float()
++            sc = (x.abs().amax(1, keepdim=True).clamp_min(1e-8) / 127.0).to(torch.bfloat16)
++            q = torch.round(x / sc.float()).clamp(-128, 127)
++            packed[s0 : s0 + 32768] = (q + 128).to(torch.uint8).contiguous().view(torch.int32)
++            scale[s0 : s0 + 32768] = sc
++        holder = nn.Module()
++        holder.register_buffer("weight_packed", packed, persistent=False)
++        holder.register_buffer("weight_scale", scale, persistent=False)
++        holder.num_embeddings = V
++        holder.org_vocab_size = getattr(self.lm_head, "org_vocab_size", V)
++        self._i8_holder = holder
++        self._i8_head = _Int8TiedLMHead(holder)
++        # 16비트 표는 이제 쓰지 않으므로 비움 (0.54GB). 입력 임베딩은 대상 모델 것을 공유함
++        self.lm_head.weight.data = torch.empty(0, H, dtype=w.dtype, device=w.device)
++        del w
+diff --git a/vllm/v1/attention/ops/int4_per_token_head.py b/vllm/v1/attention/ops/int4_per_token_head.py
+index 3567f49..baeb563 100644
+--- a/vllm/v1/attention/ops/int4_per_token_head.py
++++ b/vllm/v1/attention/ops/int4_per_token_head.py
+@@ -90,6 +90,8 @@ def _reshape_cache_int4_kernel(
+     head_size: tl.constexpr,
+     head_size_v: tl.constexpr,
+     PACKED_HEAD_PADDED: tl.constexpr,
++    in_rescale=1.0,
++    RESCALE: tl.constexpr = False,
+ ):
+     """INT4 asymmetric quantization with zero-point steganography."""
+     tok = tl.program_id(0)
+@@ -113,6 +115,9 @@ def _reshape_cache_int4_kernel(
+ 
+     k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(tl.float32)
+     k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(tl.float32)
++    if RESCALE:  # local patch: RHT 뒤처리 (fp32 곱 → bf16 반올림) 를 여기서 — 원래 별도 커널과 비트 동일
++        k_even = (k_even * in_rescale).to(tl.bfloat16).to(tl.float32)
++        k_odd = (k_odd * in_rescale).to(tl.bfloat16).to(tl.float32)
+ 
+     k_min = tl.minimum(
+         tl.min(tl.where(even_k_mask, k_even, float("inf"))),
+@@ -187,6 +192,9 @@ def _reshape_cache_int4_kernel(
+ 
+     v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(tl.float32)
+     v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(tl.float32)
++    if RESCALE:
++        v_even = (v_even * in_rescale).to(tl.bfloat16).to(tl.float32)
++        v_odd = (v_odd * in_rescale).to(tl.bfloat16).to(tl.float32)
+ 
+     v_min = tl.minimum(
+         tl.min(tl.where(even_v_mask, v_even, float("inf"))),
+@@ -266,6 +274,7 @@ def _run_reshape_kernel(
+     v_scale_cache: torch.Tensor,
+     slot_mapping: torch.Tensor,
+     packing_factor: int,
++    rescale: float | None = None,
+ ) -> None:
+     """Launch the packed INT4 reshape kernel."""
+     num_tokens, num_kv_heads, head_size = key.shape
+@@ -307,6 +316,8 @@ def _run_reshape_kernel(
+         head_size=head_size,
+         head_size_v=head_size_v,
+         PACKED_HEAD_PADDED=packed_padded,
++        in_rescale=float(rescale) if rescale is not None else 1.0,
++        RESCALE=rescale is not None,
+         num_warps=num_warps,
+     )
+ 
+@@ -384,6 +395,8 @@ def _attn_packed(
+     # 2 → INT4 nibble pair (asymmetric + zp).  The packed KV cache stores
+     # one byte per ``packed_offs``, holding PACKING_FACTOR values.
+     PACKING_FACTOR: tl.constexpr,
++    V_OFF: tl.constexpr = 0,
++    KV_ALIGN: tl.constexpr = 8,
+     FP8_MIN: tl.constexpr = float8_info.min,
+     FP8_MAX: tl.constexpr = float8_info.max,
+ ):
+@@ -442,15 +455,15 @@ def _attn_packed(
+         query_ptr + q_base + offs_s0[None, :],
+         mask=mask_s0[None, :] & q_mask,
+         other=0.0,
+-    ).to(tl.float32)
++    )
+     Q_s1 = tl.load(
+         query_ptr + q_base + offs_s1[None, :],
+         mask=mask_s1[None, :] & q_mask,
+         other=0.0,
+-    ).to(tl.float32)
++    )
+ 
+     # INT4 asymmetric correction needs sum(Q) per row.
+-    Q_sum = tl.sum(Q_s0, axis=1) + tl.sum(Q_s1, axis=1)
++    Q_sum = tl.sum(Q_s0.to(tl.float32), axis=1) + tl.sum(Q_s1.to(tl.float32), axis=1)
+ 
+     block_table_offset = seq_idx * block_table_stride
+ 
+@@ -506,6 +519,9 @@ def _attn_packed(
+             + packed_offs[:, None] * stride_k_cache_3
+             + slot_in_blk[None, :] * stride_k_cache_1
+         )
++        # local patch (embeddinggemma 2026-12-03): 실제 KV 배치는 슬롯 간격 264바이트 (16 의 배수 아님) →
++        # Triton 이 정렬을 몰라 1바이트씩 읽음. 8바이트 정렬·연속 힌트로 벡터 로드 (3090 실측 269→211us)
++        k_off = tl.max_contiguous(tl.multiple_of(k_off, [KV_ALIGN, 1]), [KV_ALIGN, 1])
+         K_packed = tl.load(
+             key_cache_ptr + k_off,
+             mask=packed_dim_mask[:, None] & tile_mask[None, :],
+@@ -517,19 +533,28 @@ def _attn_packed(
+             + packed_offs[None, :] * stride_v_cache_3
+             + slot_in_blk[:, None] * stride_v_cache_1
+         )
+-        V_packed = tl.load(
+-            value_cache_ptr + v_off,
+-            mask=packed_dim_mask[None, :] & tile_mask[:, None],
+-            other=0,
+-        )
++        if V_OFF > 0:
++            v_off = tl.max_contiguous(tl.multiple_of(v_off + V_OFF, [1, 4]), [1, 4])
++            V_packed = tl.load(
++                key_cache_ptr + v_off,
++                mask=packed_dim_mask[None, :] & tile_mask[:, None],
++                other=0,
++            )
++        else:
++            v_off = tl.max_contiguous(tl.multiple_of(v_off, [1, KV_ALIGN]), [1, KV_ALIGN])
++            V_packed = tl.load(
++                value_cache_ptr + v_off,
++                mask=packed_dim_mask[None, :] & tile_mask[:, None],
++                other=0,
++            )
+         # Dequantize KV.  INT4 unpacks nibbles as plain uint [0..15];
+         # the zero-point is applied on the score side.
+         K_s0_u, K_s1_u = unpack_int4_nibbles(K_packed)
+-        K_s0 = K_s0_u.to(tl.float32)
+-        K_s1 = K_s1_u.to(tl.float32)
++        K_s0 = K_s0_u.to(Q_s0.dtype)
++        K_s1 = K_s1_u.to(Q_s0.dtype)
+         V_s0_u, V_s1_u = unpack_int4_nibbles(V_packed)
+-        V_s0 = V_s0_u.to(tl.float32)
+-        V_s1 = V_s1_u.to(tl.float32)
++        V_s0 = V_s0_u.to(tl.float16)
++        V_s1 = V_s1_u.to(tl.float16)
+ 
+         ks_idx = (
+             physical_block_idx * stride_ks_blk
+@@ -598,15 +623,16 @@ def _attn_packed(
+         if SLIDING_WINDOW:
+             qpos_lo = q_block_local_idx * BLOCK_Q
+             sw_mask = (context_len + qpos_lo - seq_offset) < SLIDING_WINDOW
+-            V_s0 = tl.where(sw_mask[:, None], V_s0, 0.0)
+-            V_s1 = tl.where(sw_mask[:, None], V_s1, 0.0)
++            V_s0 = tl.where(sw_mask[:, None], V_s0, 0.0).to(tl.float16)
++            V_s1 = tl.where(sw_mask[:, None], V_s1, 0.0).to(tl.float16)
+ 
+         # Fuse v per-(token, head) scale into P.  INT4 also subtracts
+         # the v-zero-point contribution from each stream once.
+         P_v = (P * v_token_head_scales[None, :]).to(tl.float32)
+         Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
+-        acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
+-        acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
++        P_h = P_v.to(tl.float16)
++        acc_s0 += tl.dot(P_h, V_s0) - Pv_zp_sum[:, None]
++        acc_s1 += tl.dot(P_h, V_s1) - Pv_zp_sum[:, None]
+ 
+     # Epilogue.  2D writes the final output with optional FP8 clamp;
+     # 3D writes the per-segment partials (output / max / expsum) for
+@@ -744,6 +770,20 @@ def _launch_packed_attn(
+         or num_seqs > seq_threshold_3D
+         or is_batch_invariant
+     )
++    # local patch (embeddinggemma 2026-12-03): 추측 디코딩의 짧은 다중 토큰 쿼리(요청당 <=8)도
++    # 문맥을 구간으로 나눠 병렬 처리 (2D 는 요청×KV헤드 만큼만 일감 → 3090 SM 82개를 못 채움)
++    import os as _os
++    if (
++        not use_3d
++        and _os.environ.get("VLLM_ATTN_3D_SPEC")
++        and softmax_segm_output is not None
++        and num_par_softmax_segments is not None
++        and max_seqlen_q <= int(_os.environ.get("VLLM_ATTN_3D_MAXQ", "8"))
++        and q.shape[0] <= softmax_segm_output.shape[0]
++        and num_kv_heads <= int(_os.environ.get("VLLM_ATTN_3D_MAXKVH", "4"))
++        and not is_batch_invariant
++    ):
++        use_3d = True
+ 
+     # 3D never reads ``output_ptr`` and 2D never reads the segm tensors,
+     # but Triton needs a non-null pointer everywhere; reuse ``out`` as
+@@ -760,6 +800,42 @@ def _launch_packed_attn(
+     else:
+         grid = (total_num_q_blocks, num_kv_heads)
+         tile_size = TILE_SIZE_PREFILL
++    # local patch (embeddinggemma 2026-12-03): 곱셈 입력 16비트 (fp32 누적) 로 바꾼 커널은 공유 메모리가
++    # 줄어 SM 당 블록이 늘어남 → 3090 실측 최적 설정 (헤드 256: 타일 16·워프 2 → 410→162us,
++    # 헤드 512: 타일 32·워프 4 → 262→136us). 원래 설정은 공유 메모리 60KB 로 SM 당 1블록 (점유율 8%).
++    _launch_kw = {}
++    import os as _os
++    # V 를 K 포인터 + 고정 간격으로 읽기 (V 시작이 4바이트 정렬뿐이라 별도 포인터면 1바이트 로드가 됨, 3090 실측 228→180us)
++    _voff = v_cache.data_ptr() - k_cache.data_ptr()
++    if (
++        _os.environ.get("VLLM_INT4_ATTN_TUNE", "1") == "1"
++        and v_cache.stride() == k_cache.stride()
++        and 0 < _voff < k_cache.stride(1)
++        and _voff % 4 == 0
++        and k_cache.dtype == v_cache.dtype
++    ):
++        _launch_kw["V_OFF"] = _voff
++    # 분리 배치 (triton_attn._int4_split_layout): 토큰 간격·시작이 16 의 배수 → 16바이트 정렬 힌트
++    if (_os.environ.get("VLLM_INT4_ATTN_TUNE", "1") == "1" and "V_OFF" not in _launch_kw
++            and all(x % 16 == 0 for x in tuple(k_cache.stride()[:3]) + tuple(v_cache.stride()[:3]))
++            and k_cache.stride(3) == 1 and v_cache.stride(3) == 1
++            and k_cache.data_ptr() % 16 == 0 and v_cache.data_ptr() % 16 == 0):
++        _launch_kw["KV_ALIGN"] = 16
++    if not use_3d and _os.environ.get("VLLM_INT4_ATTN_TUNE", "1") == "1":
++        if head_size <= 256:
++            tile_size = 64   # V 정렬 로드 후 재탐색 (12-04): 195→169us
++            _launch_kw.update({"num_warps": 4, "num_stages": 1})
++        else:
++            tile_size = 32
++            _launch_kw.update({"num_warps": 4, "num_stages": 2})
++        # 튜닝 탐색용 덮어쓰기 (예: VLLM_INT4_ATTN_CFG256="64,4,1,16" = 타일,워프,스테이지,정렬)
++        _cfg = _os.environ.get("VLLM_INT4_ATTN_CFG256" if head_size <= 256 else "VLLM_INT4_ATTN_CFG512")
++        if _cfg:
++            _t, _w, _s, _a = (int(x) for x in _cfg.split(","))
++            tile_size = _t
++            _launch_kw.update({"num_warps": _w, "num_stages": _s})
++            if "KV_ALIGN" in _launch_kw:
++                _launch_kw["KV_ALIGN"] = _a
+ 
+     _attn_packed[grid](
+         output_ptr=out,
+@@ -823,6 +899,7 @@ def _launch_packed_attn(
+         USE_FP8=output_scale is not None,
+         IS_3D=use_3d,
+         PACKING_FACTOR=packing_factor,
++        **_launch_kw,
+     )
+ 
+     if use_3d:
+@@ -864,8 +941,7 @@ def reshape_and_cache_int4(
+     v_scale_cache: torch.Tensor,
+ ) -> None:
+     """Pre-rotate (RHT), pack to INT4 and write into the paged cache."""
+-    key = single_rht(key.float()).to(key.dtype)
+-    value = single_rht(value.float()).to(value.dtype)
++    key, value, _resc = _rht_fwd_kv(key, value, fold_post=True)
+     _run_reshape_kernel(
+         _reshape_cache_int4_kernel,
+         key=key,
+@@ -876,6 +952,7 @@ def reshape_and_cache_int4(
+         v_scale_cache=v_scale_cache,
+         slot_mapping=slot_mapping,
+         packing_factor=_INT4_PACKING_FACTOR,
++        rescale=_resc,
+     )
+ 
+ 
+@@ -915,7 +992,7 @@ def unified_attention_int4(
+     by ``b`` as well.
+     """
+     q_orig_dtype = q.dtype
+-    q = single_rht(q.float()).to(q_orig_dtype)
++    q = _rht_fwd(q)
+     rht_norm = largest_power_of_2_divisor(q.shape[2])
+     softmax_scale = softmax_scale / rht_norm
+ 
+@@ -947,8 +1024,7 @@ def unified_attention_int4(
+         packing_factor=_INT4_PACKING_FACTOR,
+     )
+ 
+-    out_f = single_rht(out.float(), inverse=True) / rht_norm
+-    out.copy_(out_f.to(q_orig_dtype))
++    _rht_inv_out(out, rht_norm)
+ 
+ 
+ # ----------------------------------------------------------------------
+@@ -1165,3 +1241,135 @@ def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+         return fast_hadamard_transform(x) * d1
+     else:
+         return fast_hadamard_transform(x * d1)
++
++
++# ----------------------------------------------------------------------
++# Fused RHT (local patch): the reference path chains ~7 small PyTorch
++# kernels around hadacore (float cast, sign mul, bf16 cast, fp32 cast,
++# rescale mul, bf16 cast ...).  Here: one Triton pre-kernel (sign flip,
++# bf16 out) + hadacore in place + one Triton post-kernel that applies the
++# same fp32 ops in the same order and rounds to bf16 once — bit-identical
++# to the reference.  VLLM_INT4_FUSED_RHT=0 restores the reference path.
++# ----------------------------------------------------------------------
++import os as _os
++
++_FUSED_RHT = _os.environ.get("VLLM_INT4_FUSED_RHT", "1") != "0"
++
++
++@triton.jit
++def _rht_pre_kernel(x_ptr, s_ptr, o_ptr, n_heads, stride_t, stride_h,
++                    D: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    t = row // n_heads
++    h = row % n_heads
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    m = cols < D
++    x = tl.load(x_ptr + t.to(tl.int64) * stride_t + h * stride_h + cols, mask=m, other=0.0)
++    sg = tl.load(s_ptr + cols, mask=m, other=1.0)
++    y = x.to(tl.float32) * sg
++    tl.store(o_ptr + row.to(tl.int64) * D + cols, y.to(o_ptr.dtype.element_ty), mask=m)
++
++
++@triton.jit
++def _rht_post_kernel(y_ptr, s_ptr, o_ptr, n_heads, stride_t, stride_h, rescale, norm,
++                     D: tl.constexpr, BLOCK: tl.constexpr, INVERSE: tl.constexpr):
++    row = tl.program_id(0)
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    m = cols < D
++    y = tl.load(y_ptr + row.to(tl.int64) * D + cols, mask=m, other=0.0).to(tl.float32)
++    y = y * rescale
++    if INVERSE:
++        sg = tl.load(s_ptr + cols, mask=m, other=1.0)
++        y = y * sg
++        y = y / norm
++    t = row // n_heads
++    h = row % n_heads
++    tl.store(o_ptr + t.to(tl.int64) * stride_t + h * stride_h + cols,
++             y.to(o_ptr.dtype.element_ty), mask=m)
++
++
++def _fused_rht_ok(x: torch.Tensor) -> bool:
++    d = x.shape[-1]
++    return (_FUSED_RHT and x.dim() == 3 and x.is_cuda and x.dtype == torch.bfloat16
++            and d & (d - 1) == 0 and d <= (1 << 15) and x.stride(-1) == 1
++            and _hadacore_available())
++
++
++def _rht_fwd(x: torch.Tensor) -> torch.Tensor:
++    """== single_rht(x.float()).to(x.dtype)  (bit-identical)."""
++    if not _fused_rht_ok(x):
++        return single_rht(x.float()).to(x.dtype)
++    from vllm import _custom_ops as ops
++    T, Hh, D = x.shape
++    s = _get_rht_signs(D, 0, x.device)
++    buf = torch.empty((T, Hh, D), dtype=torch.bfloat16, device=x.device)
++    if T * Hh == 0:
++        return buf
++    BLOCK = min(D, 1024)
++    grid = (T * Hh, triton.cdiv(D, BLOCK))
++    _rht_pre_kernel[grid](x, s, buf, Hh, x.stride(0), x.stride(1), D=D, BLOCK=BLOCK, num_warps=4)
++    ops.hadacore_transform(buf, inplace=True)
++    _rht_post_kernel[grid](buf, s, buf, Hh, D * Hh, D, float(D ** 0.5), 1.0,
++                           D=D, BLOCK=BLOCK, INVERSE=False, num_warps=4)
++    return buf
++
++
++def _rht_inv_out(out: torch.Tensor, rht_norm: int) -> None:
++    """== out.copy_((single_rht(out.float(), inverse=True) / rht_norm).to(out.dtype))."""
++    if not _fused_rht_ok(out) or largest_power_of_2_divisor(out.shape[-1]) != out.shape[-1]:
++        out_f = single_rht(out.float(), inverse=True) / rht_norm
++        out.copy_(out_f.to(out.dtype))
++        return
++    from vllm import _custom_ops as ops
++    T, Hh, D = out.shape
++    if T * Hh == 0:
++        return
++    s = _get_rht_signs(D, 0, out.device)
++    buf = out if out.is_contiguous() else out.contiguous()   # contiguous: hadacore in place on out
++    ops.hadacore_transform(buf, inplace=True)
++    BLOCK = min(D, 1024)
++    grid = (T * Hh, triton.cdiv(D, BLOCK))
++    _rht_post_kernel[grid](buf, s, out, Hh, out.stride(0), out.stride(1), float(D ** 0.5), float(rht_norm),
++                           D=D, BLOCK=BLOCK, INVERSE=True, num_warps=4)
++
++
++@triton.jit
++def _rht_pre2_kernel(k_ptr, v_ptr, s_ptr, o_ptr, n_heads, sk_t, sk_h, sv_t, sv_h,
++                     D: tl.constexpr, BLOCK: tl.constexpr):
++    # 출력 [T, 2H, D]: 앞 H 헤드 = K, 뒤 H 헤드 = V
++    row = tl.program_id(0)
++    t = row // (2 * n_heads)
++    hh = row % (2 * n_heads)
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    m = cols < D
++    if hh < n_heads:
++        x = tl.load(k_ptr + t.to(tl.int64) * sk_t + hh * sk_h + cols, mask=m, other=0.0)
++    else:
++        x = tl.load(v_ptr + t.to(tl.int64) * sv_t + (hh - n_heads) * sv_h + cols, mask=m, other=0.0)
++    sg = tl.load(s_ptr + cols, mask=m, other=1.0)
++    y = x.to(tl.float32) * sg
++    tl.store(o_ptr + row.to(tl.int64) * D + cols, y.to(o_ptr.dtype.element_ty), mask=m)
++
++
++def _rht_fwd_kv(key: torch.Tensor, value: torch.Tensor, fold_post: bool = False):
++    """== (_rht_fwd(key), _rht_fwd(value))  (비트 동일), 커널 수 6 → 3.
++    fold_post=True: 뒤처리(스케일 곱) 를 건너뛰고 (k, v, rescale) 반환 → KV 쓰기 커널이 로드 직후 같은 연산을 함."""
++    if not (_fused_rht_ok(key) and _fused_rht_ok(value) and key.shape == value.shape):
++        k2, v2 = _rht_fwd(key), _rht_fwd(value)
++        return (k2, v2, None) if fold_post else (k2, v2)
++    from vllm import _custom_ops as ops
++    T, Hh, D = key.shape
++    buf = torch.empty((T, 2 * Hh, D), dtype=torch.bfloat16, device=key.device)
++    if T * Hh == 0:
++        return (buf[:, :Hh], buf[:, Hh:], None) if fold_post else (buf[:, :Hh], buf[:, Hh:])
++    s = _get_rht_signs(D, 0, key.device)
++    BLOCK = min(D, 1024)
++    grid = (T * 2 * Hh, triton.cdiv(D, BLOCK))
++    _rht_pre2_kernel[grid](key, value, s, buf, Hh, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
++                           D=D, BLOCK=BLOCK, num_warps=4)
++    ops.hadacore_transform(buf, inplace=True)
++    if fold_post:
++        return buf[:, :Hh], buf[:, Hh:], float(D ** 0.5)
++    _rht_post_kernel[grid](buf, s, buf, 2 * Hh, 2 * Hh * D, D, float(D ** 0.5), 1.0,
++                           D=D, BLOCK=BLOCK, INVERSE=False, num_warps=4)
++    return buf[:, :Hh], buf[:, Hh:]
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+index a95b0c1..ddee487 100644
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -404,6 +404,8 @@ class TritonAttentionImpl(AttentionImpl):
+         if self._k_scale_cache is not None:
+             return
+         from vllm.utils.torch_utils import get_dtype_size
++        if self._int4_split_layout(kv_cache):
++            return
+ 
+         num_blocks, nkv, block_size, content = kv_cache.shape
+         dtype_sz = kv_cache.element_size()
+@@ -450,6 +452,48 @@ class TritonAttentionImpl(AttentionImpl):
+         )
+         self._v_scale_cache.fill_(1.0)
+ 
++    def _int4_split_layout(self, kv_cache: torch.Tensor) -> bool:
++        """local patch (embeddinggemma 2026-12-04): int4 KV 의 (블록, 헤드) 묶음 안 배치를
++        토큰마다 [K|ks|V|vs] (264B, 16 의 배수 아님) 대신 [K x bs | V x bs | ks x bs | vs x bs] 로 봄.
++        같은 바이트 수·같은 할당, 뷰(stride)만 바뀜 → 토큰 간격 128B 라 16바이트 벡터 로드, 스케일은 연속.
++        값은 그대로라 계산 결과 동일. 쓰기(reshape)·읽기(attention) 모두 이 뷰를 거침. VLLM_INT4_KV_SPLIT=0 이면 원래 배치."""
++        import os as _os
++        if _os.environ.get("VLLM_INT4_KV_SPLIT", "1") == "0":
++            return False
++        if self._kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD or kv_cache.element_size() != 1:
++            return False
++        num_blocks, nkv, bs, content = kv_cache.shape
++        st = kv_cache.stride()
++        pad = 4
++        padded = content // 2
++        hs = padded - pad
++        # (블록, 헤드) 묶음이 연속(HND)이어야 함: 슬롯 간격 = content, 헤드 간격 = bs*content
++        if not (st[3] == 1 and st[2] == content and st[1] == bs * content and hs % 16 == 0):
++            return False
++        # Nsight 실측 (12-04): head 512(hs 256B) 는 315→253us, head 256(hs 128B) 는 198→202us 로 이득 없음 → 큰 헤드만
++        if hs < int(_os.environ.get("VLLM_INT4_KV_SPLIT_MIN_HS", "256")):
++            return False
++        raw = kv_cache.untyped_storage()
++        base_u8 = torch.tensor([], dtype=kv_cache.dtype, device=kv_cache.device).set_(raw)
++        base_f32 = torch.tensor([], dtype=torch.float32, device=kv_cache.device).set_(raw)
++        off = kv_cache.storage_offset()
++        assert off % 4 == 0 and st[0] % 4 == 0 and st[1] % 4 == 0
++        # 논리 모양은 원래와 같게 (B, N, H, padded) — 커널은 앞의 hs 바이트만 읽고 씀
++        key_cache = torch.as_strided(base_u8, size=(num_blocks, bs, nkv, padded),
++                                     stride=(st[0], hs, st[1], 1), storage_offset=off)
++        value_cache = torch.as_strided(base_u8, size=(num_blocks, bs, nkv, padded),
++                                       stride=(st[0], hs, st[1], 1), storage_offset=off + bs * hs)
++        self._k_scale_cache = torch.as_strided(base_f32, size=(num_blocks, bs, nkv),
++                                               stride=(st[0] // 4, 1, st[1] // 4),
++                                               storage_offset=(off + 2 * bs * hs) // 4)
++        self._v_scale_cache = torch.as_strided(base_f32, size=(num_blocks, bs, nkv),
++                                               stride=(st[0] // 4, 1, st[1] // 4),
++                                               storage_offset=(off + 2 * bs * hs + 4 * bs) // 4)
++        self._k_scale_cache.fill_(1.0)
++        self._v_scale_cache.fill_(1.0)
++        self._split_kv_views = (kv_cache.data_ptr(), key_cache, value_cache)
++        return True
++
+     def fused_output_quant_supported(self, quant_key: QuantKey):
+         return quant_key == kFp8StaticTensorSym
+ 
+@@ -709,6 +753,11 @@ class TritonAttentionImpl(AttentionImpl):
+         """Per-token-head K/V cache views (ensures scale caches; FP8 retyped)."""
+         self._ensure_scale_caches(kv_cache)
+         padded_hs = kv_cache.shape[-1] // 2
++        if getattr(self, "_split_kv_views", None) is not None:
++            if self._split_kv_views[0] != kv_cache.data_ptr():   # 다른 캐시 텐서면 뷰를 다시 만듦
++                self._k_scale_cache = None
++                assert self._int4_split_layout(kv_cache)
++            return self._split_kv_views[1], self._split_kv_views[2]
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(padded_hs, dim=-1)
+         if self._kv_quant_mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
+             key_cache = key_cache.view(self.fp8_dtype)
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+index 1ee52a1..5ccfaf3 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+@@ -782,8 +782,15 @@ def apply_gptq_marlin_linear(
+         assert wtype == scalar_types.uint4b8, (
+             "W8A8-INT8 is not supported by marlin kernel."
+         )
+-        reshaped_x, a_scales = marlin_quant_input(reshaped_x, input_dtype)
+-        a_scales = a_scales * input_global_scale
++        import os as _os
++        if (input_global_scale is not None and input_global_scale.dtype == torch.float32
++                and input_global_scale.numel() == 1 and _os.environ.get("VLLM_MARLIN_FUSE_GSCALE", "1") == "1"):
++            # local patch: 양자화 + 전역 스케일 곱을 한 커널로 (비트 동일)
++            from vllm.model_executor.layers.quantization.utils.int8_utils import per_token_quant_int8_gs
++            reshaped_x, a_scales = per_token_quant_int8_gs(reshaped_x.reshape(-1, reshaped_x.shape[-1]), input_global_scale)
++        else:
++            reshaped_x, a_scales = marlin_quant_input(reshaped_x, input_dtype)
++            a_scales = a_scales * input_global_scale
+     elif input_dtype == torch.float8_e4m3fn:
+         assert wtype == scalar_types.uint4b8, (
+             "INT8 weight + FP8 activation is not supported."
+diff --git a/vllm/model_executor/layers/quantization/utils/int8_utils.py b/vllm/model_executor/layers/quantization/utils/int8_utils.py
+index 1180e2d..770f069 100644
+--- a/vllm/model_executor/layers/quantization/utils/int8_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/int8_utils.py
+@@ -87,6 +87,53 @@ def _per_token_quant_int8(
+     tl.store(scale_ptr + row_id, scale_x)
+ 
+ 
++@triton.jit
++def _per_token_quant_int8_gs(
++    x_ptr,
++    xq_ptr,
++    scale_ptr,
++    gs_ptr,
++    stride_x,
++    stride_xq,
++    N,
++    BLOCK: tl.constexpr,
++):
++    # local patch (embeddinggemma 2026-12-04): _per_token_quant_int8 + Marlin 의 `a_scales * input_global_scale`
++    # (따로 돌던 1-블록 커널) 을 합침. 같은 fp32 곱 1회라 비트 동일.
++    row_id = tl.program_id(0)
++    cols = tl.arange(0, BLOCK)
++    mask = cols < N
++    x = tl.load(x_ptr + row_id * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
++    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
++    scale_x = absmax / 127
++    x_q = x * (127 / absmax)
++    x_q = round_int8(x_q)
++    tl.store(xq_ptr + row_id * stride_xq + cols, x_q, mask=mask)
++    tl.store(scale_ptr + row_id, scale_x * tl.load(gs_ptr))
++
++
++def per_token_quant_int8_gs(x, global_scale):
++    """== (q, s) = per_token_quant_int8(x); (q, s * global_scale)  — 비트 동일, 커널 1개."""
++    original_shape = x.shape
++    if x.dim() > 2:
++        x = x.view(-1, original_shape[-1])
++    M = x.numel() // x.shape[-1]
++    N = x.shape[-1]
++    x_q = torch.empty((M, N), device=x.device, dtype=torch.int8)
++    scales = torch.empty((M, 1), device=x.device, dtype=torch.float32)
++    BLOCK = triton.next_power_of_2(N)
++    num_warps = min(max(BLOCK // 256, 1), 8)
++    x = x.contiguous()
++    _per_token_quant_int8_gs[(M,)](
++        x, x_q, scales, global_scale,
++        stride_x=x.stride(-2), stride_xq=x_q.stride(-2), N=N, BLOCK=BLOCK,
++        num_warps=num_warps, num_stages=1,
++    )
++    x_q = x_q.view(*original_shape)
++    scales = scales.view(*original_shape[:-1], 1)
++    return x_q, scales
++
++
+ def per_token_quant_int8(x):
+     original_shape = x.shape
+     if x.dim() > 2:

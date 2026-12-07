@@ -1,0 +1,22 @@
+# 모델·빌드 산출물·측정 결과는 git 밖
+models/
+build/
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+__pycache__/
+*.pyc
+tests/golden/*.pt
+bench/out/
+bench/*.log
+bench/*.out
+bench/*.jsonl
+tests/*.log
+tests/golden/*.log
+third_party/
+
+bench/*.csv
+.gpulock/
+
+# 기계마다 다른 경로 (tools/env.sh 가 읽음)
+tools/env.local.sh
